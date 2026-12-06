@@ -46,22 +46,43 @@
 ### Q01. How does V8 JIT Compilation work under the hood (Ignition Bytecode Interpreter & TurboFan Optimizing Compiler)?
 
 #### Answer:
-V8 uses a multi-tier compilation pipeline:
-1. **Parser**: Converts JavaScript source code into an Abstract Syntax Tree (AST).
-2. **Ignition (Bytecode Interpreter)**: Generates compact bytecode from the AST. Execution starts instantly with low memory overhead. As functions execute, Ignition collects profiling feedback (type feedback vectors).
-3. **TurboFan (Optimizing Compiler)**: When a function becomes "hot" (called frequently with consistent argument types), TurboFan compiles the bytecode into highly optimized native machine code based on speculative assumptions.
-4. **Deoptimization**: If a hot function is called with unexpected argument types, the assumptions are violated, and TurboFan bails out back to Ignition bytecode execution.
+V8 uses a tiered execution pipeline (plus the mid-tier **Sparkplug** / **Maglev** compilers in modern V8) to balance fast startup with peak throughput:
+1. **Parser**: Tokenizes JS source into an AST.
+2. **Ignition (Interpreter)**: Compiles AST to compact register-based bytecode so execution begins immediately without waiting for machine-code compilation, while recording **Type Feedback Vectors** at call/property sites.
+3. **Maglev & TurboFan (Optimizing Compilers)**: When a function becomes "hot", V8 speculatively compiles bytecode to native machine code assuming observed types (e.g., always 31-bit Smi integers).
+4. **Deoptimization (Bailout)**: If an unexpected type arrives, a runtime guard fails and V8 discards the optimized frame, falling back to Ignition bytecode.
+
+#### Example:
+```bash
+# Inspect V8 TurboFan optimization & deoptimization traces in Node.js
+node --trace-opt --trace-deopt app.js
+```
 
 ---
 
 ### Q02. What causes V8 Deoptimizations (Bailouts) and "Polymorphic / Megamorphic Call Sites" in hot code paths?
 
 #### Answer:
-An **Inline Cache (IC)** tracks property lookups and function calls:
-- **Monomorphic**: Always receives objects with the exact same Hidden Class (Map). TurboFan inlines the property offset into 1 assembly instruction.
-- **Polymorphic**: Sees 2 to 4 different Hidden Classes. TurboFan generates a decision tree.
-- **Megamorphic**: Sees 5+ different Hidden Classes. TurboFan gives up on optimization and falls back to slow hash table lookups.
-- **Bailout**: Passing an integer and then a string to a math function forces TurboFan to discard compiled machine code, causing sudden CPU spikes in production.
+V8 attaches **Inline Caches (IC)** to property accesses and function call sites:
+- **Monomorphic (1 Hidden Class)**: Fastest; TurboFan inlines direct memory offset loads (`mov rax, [rbx+16]`).
+- **Polymorphic (2–4 Hidden Classes)**: Generates a small linear check branch.
+- **Megamorphic (5+ Hidden Classes)**: Exhausts the IC; V8 falls back to a global hash lookup table, hurting hot loops by 5x–20x.
+- **Common Bailout Triggers**: Mixing `number` and `string` arguments, passing `undefined`/sparse array holes (`Holey Elements`), or `try/catch` / dynamic `arguments` mutations in older code.
+
+#### Example:
+```javascript
+// Monomorphic hot helper vs Megamorphic trap
+function sumCoords(point) {
+  return point.x + point.y;
+}
+
+// Keep object shapes identical (same keys in same order) so `sumCoords` stays Monomorphic:
+class Point {
+  constructor(x, y) { this.x = x; this.y = y; }
+}
+sumCoords(new Point(1, 2));
+sumCoords(new Point(3, 4));
+```
 
 ---
 
@@ -304,27 +325,67 @@ class OrderSagaOrchestrator {
 ### Q13. How do you build an Event Sourcing engine in Node.js with append-only event logs and snapshotting?
 
 #### Answer:
-Instead of updating row states, append immutable events (`OrderCreated`, `ItemAdded`, `OrderPaid`). Replay events to reconstitute entity state. Create periodic **Snapshots** (e.g., every 100 events) to optimize hydration performance.
+Instead of overwriting mutable row columns, persist an immutable sequence of domain events (`OrderCreated`, `ItemAdded`, `OrderPaid`) keyed by `(aggregate_id, version)` with a `UNIQUE (aggregate_id, version)` constraint for optimistic concurrency. Periodically save a **Snapshot** every $N$ events so rehydrating an aggregate replays only deltas since the last snapshot.
+
+#### Example:
+```javascript
+async function appendEvent(db, aggregateId, expectedVersion, event) {
+  await db.query(
+    `INSERT INTO domain_events (aggregate_id, version, type, payload)
+     VALUES ($1, $2, $3, $4)`,
+    [aggregateId, expectedVersion + 1, event.type, JSON.stringify(event.payload)]
+  ); // Fails with unique_violation (23505) on concurrent conflicting writes
+}
+```
 
 ---
 
 ### Q14. How do you design a 50,000 msg/sec Kafka processing pipeline in Node.js with batch commits and rebalancing?
 
 #### Answer:
-Using `kafkajs`:
-- Enable `eachBatch` consumer mode.
-- Process messages in parallel using worker concurrency pools.
-- Commit consumer offsets periodically in batches (`resolveOffset` + `commitOffsetsIfNecessary`).
-- Implement partition heartbeat calls (`heartbeat()`) during processing to prevent broker-triggered consumer group rebalancing.
+Use `kafkajs` `eachBatch` instead of `eachMessage` to avoid per-message offset commit roundtrips:
+1. Process records inside the batch with bounded concurrency (`p-limit`).
+2. Call `resolveOffset(message.offset)` incrementally and `heartbeat()` periodically during slow batches so the broker does not evict the consumer and trigger a stop-the-world rebalance.
+3. Commit offsets at batch boundaries (`commitOffsetsIfNecessary()`).
+
+#### Example:
+```javascript
+await consumer.run({
+  eachBatchAutoResolve: false,
+  eachBatch: async ({ batch, resolveOffset, heartbeat, commitOffsetsIfNecessary, isRunning }) => {
+    for (const message of batch.messages) {
+      if (!isRunning()) break;
+      await handleEvent(JSON.parse(message.value.toString()));
+      resolveOffset(message.offset);
+      await heartbeat();
+    }
+    await commitOffsetsIfNecessary();
+  },
+});
+```
 
 ---
 
 ### Q15. How do you implement OpenTelemetry distributed tracing and metrics in Node.js without adding event loop lag?
 
 #### Answer:
-- Initialize the OpenTelemetry SDK before any other module loads (`node --require ./tracer.js server.js`).
-- Use **`BatchSpanProcessor`** with a non-blocking gRPC exporter instead of `SimpleSpanProcessor`.
-- Export metrics periodically (e.g. every 10s) to Prometheus scrapers.
+1. Preload instrumentation before any application imports (`node --import ./tracing.mjs server.js` in ESM or `--require` in CJS) so `http`, `pg`, and `ioredis` auto-instrument cleanly.
+2. Always use **`BatchSpanProcessor`** (never `SimpleSpanProcessor`) with bounded `maxQueueSize` and non-blocking OTLP gRPC/HTTP export intervals.
+3. Configure head-based or tail-based trace sampling (e.g., 5–10% on healthy `200` routes, 100% on `5xx` errors).
+
+#### Example:
+```javascript
+// tracing.js — loaded before server.js
+const { NodeSDK } = require('@opentelemetry/sdk-node');
+const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-grpc');
+const { getNodeAutoInstrumentations } = require('@opentelemetry/auto-instrumentations-node');
+
+const sdk = new NodeSDK({
+  traceExporter: new OTLPTraceExporter({ url: process.env.OTEL_EXPORTER_OTLP_ENDPOINT }),
+  instrumentations: [getNodeAutoInstrumentations()],
+});
+sdk.start();
+```
 
 ---
 
@@ -357,89 +418,194 @@ end
 ### Q17. How do you architect a high-scale Webhook Delivery Engine with HMAC signing and exponential jitter retries?
 
 #### Answer:
-1. Sign outgoing payloads using HMAC-SHA256 with a shared customer secret.
-2. Include `X-Signature` and `X-Timestamp` in HTTP headers.
-3. Queue outgoing deliveries in BullMQ with full jitter exponential backoff (`delay = random(0, base * 2^attempt)`).
-4. Track consecutive failures to auto-disable broken endpoints (Circuit Breaker).
+1. Sign outgoing JSON bodies using HMAC-SHA256 (`crypto.createHmac('sha256', secret)`) and include a timestamp header (`X-Webhook-Timestamp`) so receivers can reject replay attacks older than 5 minutes.
+2. Enqueue deliveries in BullMQ with **full jitter exponential backoff** (`Math.random() * baseDelay * 2 ** attempt`) to prevent retry storms when a customer endpoint recovers.
+3. Track consecutive endpoint failures in Redis to trip a per-tenant circuit breaker.
+
+#### Example:
+```javascript
+const crypto = require('node:crypto');
+
+function signWebhookPayload(secret, timestamp, rawBody) {
+  const signature = crypto
+    .createHmac('sha256', secret)
+    .update(`${timestamp}.${rawBody}`)
+    .digest('hex');
+  return `t=${timestamp},v1=${signature}`;
+}
+```
 
 ---
 
 ### Q18. How do you prevent split-brain scenarios and race conditions in multi-pod distributed cron workers?
 
 #### Answer:
-Never run raw `node-cron` across clustered pods.
+Running `node-cron` in-process across 10 Kubernetes pods triggers every job 10 times simultaneously.
 - **Remedies**:
-  1. Use **PostgreSQL Advisory Locks** (`pg_try_advisory_lock(key)`).
-  2. Use Redis **Redlock** with TTL.
-  3. Offload scheduling to a dedicated orchestrator (Kubernetes CronJobs or AWS EventBridge) that triggers a single worker pod.
+  1. Acquire a **PostgreSQL Advisory Lock** (`pg_try_advisory_lock(lockId)`) or Redis lock with TTL before executing.
+  2. Better yet, offload scheduling to a single **Kubernetes `CronJob`** or BullMQ repeatable job queue with unique `jobId` deduplication.
+
+#### Example:
+```javascript
+async function runSingletonJob(pool, lockId, taskFn) {
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS acquired', [lockId]);
+    if (!rows[0].acquired) return; // Another pod holds the lock
+    await taskFn();
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [lockId]).catch(() => {});
+    client.release();
+  }
+}
+```
 
 ---
 
 ### Q19. How do you execute zero-downtime database schema migrations using the Expand/Contract pattern in Node.js?
 
 #### Answer:
-1. **Expand**: Add new nullable column/table. Deploy code that writes to both old and new columns, reading from the old.
-2. **Backfill**: Run asynchronous migration scripts to copy historical data from old to new.
-3. **Switch**: Deploy code that reads and writes exclusively to the new column.
-4. **Contract**: Once all old pod versions terminate, drop the old column/table.
+Direct destructive DDL (`RENAME COLUMN` or `DROP COLUMN`) breaks running `v1` pods during rolling deployments.
+1. **Expand**: Add the new nullable column (`mobile_number`); deploy code writing to **both** `phone` and `mobile_number`, reading `COALESCE(mobile_number, phone)`.
+2. **Backfill**: Batch-copy historical rows in small chunks (1,000 rows/tx) to avoid table locks and replication lag.
+3. **Switch & Contract**: Deploy code reading/writing only `mobile_number`; once `v1` pods terminate, drop `phone`.
+
+#### Example:
+```sql
+-- Phase 1 (Expand): safe additive migration with zero table rewrite
+ALTER TABLE users ADD COLUMN mobile_number VARCHAR(32);
+
+-- Phase 2 (Backfill in batches):
+UPDATE users SET mobile_number = phone WHERE id BETWEEN 1 AND 5000 AND mobile_number IS NULL;
+```
 
 ---
 
 ### Q20. How do you architect a CQRS architecture in Node.js with eventual consistency and read model projections?
 
 #### Answer:
-- **Write Side (Commands)**: Optimized for fast ACID transactional writes (PostgreSQL).
-- **Domain Event Bus**: Publishes change events to Kafka.
-- **Read Side (Projections)**: Specialized projectors consume events and denormalize data into Elasticsearch or MongoDB for instantaneous $O(1)$ query reads.
+Separate the **Command (Write) Model** (normalized PostgreSQL enforcing strict ACID invariants) from **Query (Read) Models** (denormalized views in Elasticsearch, Redis, or read-optimized Postgres tables). Domain events emitted via the Outbox stream to worker projectors that update read models asynchronously and idempotently using `event.version`.
+
+#### Example:
+```javascript
+async function projectOrderSummary(readDb, event) {
+  await readDb.collection('order_summaries').updateOne(
+    { _id: event.orderId, version: { $lt: event.version } }, // Idempotent version guard
+    { $set: { status: event.status, updatedAt: event.occurredAt, version: event.version } },
+    { upsert: true }
+  );
+}
+```
 
 ---
 
 ### Q21. How do you build a high-performance native addon using Node-API (N-API) and C++ or Rust?
 
 #### Answer:
-Use `napi-rs` (Rust) or `node-addon-api` (C++):
-- Compile native functions to `.node` shared libraries.
-- Execute CPU-intensive algorithms directly on bare metal without V8 garbage collection overhead.
+Use **Node-API (N-API)** via `napi-rs` (Rust) or `node-addon-api` (C++). Unlike legacy V8 NAN addons, Node-API provides an **ABI-stable** C interface so compiled `.node` binaries continue working across major Node.js upgrades without recompilation. Offload heavy CPU work onto `AsyncWorker` / `tokio` threads so the JS event loop remains unblocked.
+
+#### Example:
+```rust
+// napi-rs Rust addon compiled to .node binary
+use napi_derive::napi;
+
+#[napi]
+pub fn fast_checksum(input: &[u8]) -> u32 {
+  input.iter().fold(0u32, |acc, &b| acc.wrapping_add(b as u32))
+}
+```
 
 ---
 
 ### Q22. How do you profile Node.js production performance using Linux `perf`, flamegraphs, and eBPF?
 
 #### Answer:
-Run Node.js with `--perf-basic-prof`:
-1. Record CPU stack traces using Linux `perf record -F 99 -p <pid> -g -- sleep 30`.
-2. Generate flamegraphs using `perf-script` to inspect JavaScript and C++ kernel stack frames together.
-3. Use **eBPF (bcc-tools)** to trace off-CPU I/O block times and TCP queue latencies without impacting production throughput.
+Start Node.js with `--interpreted-frames-native-stack` (or `--perf-basic-prof` on older Node) so Linux `perf` resolves JS function symbols alongside C++ V8/libuv/kernel frames:
+1. Record stacks at 99Hz (`perf record -F 99 -p <pid> -g -- sleep 30`).
+2. Collapse stacks and render an SVG Flamegraph (`stackcollapse-perf.pl | flamegraph.pl`).
+3. Use **eBPF (`offcputime` / `tcplife`)** to pinpoint off-CPU kernel/I-O stalls without significant overhead.
+
+#### Example:
+```bash
+node --interpreted-frames-native-stack server.js &
+perf record -F 99 -p $! -g -- sleep 30
+perf script > out.perf
+```
 
 ---
 
 ### Q23. How do you handle graceful socket draining and connection migration during rolling updates in Kubernetes?
 
 #### Answer:
-On `SIGTERM`:
-1. Immediately fail Kubernetes Readiness probes (`503 Service Unavailable`) so endpoints remove the pod.
-2. Stop accepting new HTTP connections via `server.close()`.
-3. Set `Connection: close` header on remaining in-flight HTTP responses.
-4. Wait for existing keep-alive connections to drain within a grace period (e.g. 15s) before closing DB connections and exiting.
+When Kubernetes sends `SIGTERM`, `kube-proxy` updates iptables asynchronously — new requests can still arrive for 2–5 seconds after `SIGTERM`!
+1. Mark `/healthz/readiness` unhealthy (`503`) immediately.
+2. Wait a brief `preStop` / drain delay (e.g., 5s) before calling `server.close()` (and `server.closeIdleConnections()` in Node 18.2+), or let `keepAliveTimeout` expire cleanly.
+3. Close DB/Redis pools only after HTTP requests finish draining, with a hard safety timeout before `SIGKILL`.
+
+#### Example:
+```javascript
+let isShuttingDown = false;
+app.get('/healthz/readiness', (_req, res) =>
+  res.status(isShuttingDown ? 503 : 200).send(isShuttingDown ? 'DRAINING' : 'OK')
+);
+
+process.on('SIGTERM', () => {
+  isShuttingDown = true;
+  setTimeout(() => {
+    server.close(async () => {
+      await dbPool.end();
+      process.exit(0);
+    });
+  }, 5000);
+});
+```
 
 ---
 
 ### Q24. How do you implement Zero-Trust mTLS and dynamic certificate rotation in Node.js internal microservices?
 
 #### Answer:
-Configure `https.createServer` with:
-- `requestCert: true` and `rejectUnauthorized: true`.
-- Validate client certificates against internal CA authority.
-- Implement `tlsSocket.setSecureContext()` to swap out expiring SSL certificates in memory without restarting the Node.js server.
+Require mutual TLS (`requestCert: true`, `rejectUnauthorized: true`, trusted internal `ca`) on internal `https.createServer` / gRPC services so every caller proves cryptographic identity via SPIFFE/X.509 client certs. Watch mounted secret files (`fs.watch` / rotation interval) and call `server.setSecureContext({ key, cert, ca })` to rotate certificates seamlessly in memory with zero dropped connections.
+
+#### Example:
+```javascript
+const https = require('node:https');
+const fs = require('node:fs');
+
+const server = https.createServer({
+  key: fs.readFileSync('/certs/tls.key'),
+  cert: fs.readFileSync('/certs/tls.crt'),
+  ca: fs.readFileSync('/certs/ca.crt'),
+  requestCert: true,
+  rejectUnauthorized: true,
+}, app);
+
+function reloadCerts() {
+  server.setSecureContext({
+    key: fs.readFileSync('/certs/tls.key'),
+    cert: fs.readFileSync('/certs/tls.crt'),
+    ca: fs.readFileSync('/certs/ca.crt'),
+  });
+}
+```
 
 ---
 
 ### Q25. How do you build an enterprise dynamic Feature Flagging engine with zero-latency evaluation?
 
 #### Answer:
-Never make HTTP calls to third-party feature flag servers on every request.
-- Establish an in-memory client connected via Server-Sent Events (SSE) or WebSockets to the feature flag control plane (e.g. LaunchDarkly / Unleash).
-- Flags are evaluated synchronously in memory ($<1\mu\text{s}$) against user context.
+Never make synchronous per-request HTTP calls to a feature flag provider. Maintain an in-memory ruleset pushed via **SSE / WebSocket streaming** (or fast local Redis pub-sub), and evaluate percentage rollouts deterministically using a fast hash (`SHA-256` / MurmurHash3) of `(flagKey + userId)` in $<1\mu\text{s}$.
+
+#### Example:
+```javascript
+const crypto = require('node:crypto');
+
+function isEnabledForUser(flagKey, userId, rolloutPercent) {
+  const hash = crypto.createHash('sha256').update(`${flagKey}:${userId}`).digest();
+  const bucket = hash.readUInt32BE(0) % 100;
+  return bucket < rolloutPercent;
+}
+```
 
 ---
 
@@ -471,18 +637,39 @@ const json = stringify({ id: 1, name: 'Alice' });
 ### Q27. How do you design an API Idempotency layer in Node.js with distributed locks and TTL cache envelopes?
 
 #### Answer:
-Using Redis:
-1. `SET idempotency:key "LOCKED" NX EX 30`.
-2. If key exists and is `"LOCKED"`, return `409 Conflict` (request currently in flight).
-3. If key exists with payload, return cached response.
-4. If acquired, execute business logic, write response envelope `{ status, data }` to Redis with 24h TTL, and return.
+Using Redis atomic `SET ... NX EX` + Express middleware:
+1. Acquire lock: `SET idempotency:<key> "LOCKED" NX EX 30`.
+2. If not acquired: inspect existing key; if `"LOCKED"`, return `409 Conflict` (concurrent duplicate in flight); if JSON envelope exists, replay cached `{ status, body }` immediately.
+3. If acquired: execute handler, store serialized response envelope in Redis with 24h TTL (`SET idempotency:<key> <json> EX 86400`), and return.
+
+#### Example:
+```javascript
+async function idempotencyMiddleware(req, res, next) {
+  const key = req.get('Idempotency-Key');
+  if (!key) return res.status(400).json({ error: 'Missing Idempotency-Key' });
+
+  const redisKey = `idem:${req.user.id}:${key}`;
+  const locked = await redis.set(redisKey, JSON.stringify({ status: 'LOCKED' }), 'NX', 'EX', 30);
+  if (!locked) {
+    const cached = JSON.parse(await redis.get(redisKey));
+    if (cached.status === 'LOCKED') return res.status(409).json({ error: 'Request in flight' });
+    return res.status(cached.statusCode).json(cached.body);
+  }
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    redis.set(redisKey, JSON.stringify({ statusCode: res.statusCode, body }), 'EX', 86400);
+    return origJson(body);
+  };
+  next();
+}
+```
 
 ---
 
 ### Q28. How do you design a thread pool manager with Piscina and Worker Threads for CPU-bound microservices?
 
 #### Answer:
-**Piscina** is an efficient worker thread pool implementation with work-stealing scheduling.
+**Piscina** is an efficient worker thread pool implementation with work-stealing scheduling, fixed queue bounds (`maxQueue`), and automatic `AbortController` task cancellation.
 
 #### Example:
 ```javascript
@@ -493,10 +680,11 @@ const pool = new Piscina({
   filename: path.resolve(__dirname, 'worker-task.js'),
   minThreads: 4,
   maxThreads: 16,
+  maxQueue: 1000, // Backpressure: reject early instead of OOMing under spike load
 });
 
-async function computeHeavyTask(data) {
-  return await pool.run(data);
+async function computeHeavyTask(data, signal) {
+  return pool.run(data, { signal });
 }
 ```
 
@@ -505,48 +693,130 @@ async function computeHeavyTask(data) {
 ### Q29. How do you handle Poison Pills, Kafka consumer group rebalances, and consumer lag alerts in production?
 
 #### Answer:
-- **Poison Pill**: A message that crashes the consumer code repeatedly. Catch unhandled deserialization/business errors, route message to a Dead Letter Queue (DLQ), and commit the offset to allow the partition to advance.
-- Monitor consumer lag (`logEndOffset - currentOffset`) via Prometheus alerting when lag exceeds threshold.
+- **Poison Pill**: A malformed payload or deterministic business error crashes the consumer in an infinite retry loop, stalling the entire partition. Catch unrecoverable errors after $N$ retries, publish `{ originalTopic, offset, error, payload }` to a **Dead Letter Queue (DLQ)**, and advance/commit the offset so healthy messages continue flowing.
+- **Consumer Lag**: Export `logEndOffset - committedOffset` per partition to Prometheus and alert when lag grows monotonically.
+
+#### Example:
+```javascript
+async function processWithDlq(producer, topic, message, handler) {
+  try {
+    await handler(message);
+  } catch (err) {
+    await producer.send({
+      topic: `${topic}.dlq`,
+      messages: [{
+        key: message.key,
+        value: message.value,
+        headers: { 'x-error': Buffer.from(err.message) },
+      }],
+    });
+  }
+}
+```
 
 ---
 
 ### Q30. How do you design a Resilient Multi-Region Active-Active backend in Node.js with conflict resolution?
 
 #### Answer:
-1. Deploy stateless Node.js clusters in multiple regions behind global Anycast DNS.
-2. Backed by multi-region distributed databases (CockroachDB, YugabyteDB, or DynamoDB Global Tables).
-3. Handle concurrent mutations using **Last-Write-Wins (LWW)** with hybrid logical clocks (HLC) or **CRDTs (Conflict-free Replicated Data Types)**.
+1. Deploy stateless Node.js APIs across multiple regions (`us-east`, `eu-west`, `ap-south`) behind Anycast / GeoDNS health-checked routing.
+2. Back them with globally replicated databases (CockroachDB, Spanner, or DynamoDB Global Tables).
+3. Resolve concurrent cross-region edits via **Hybrid Logical Clocks (HLC) Last-Write-Wins**, **CRDTs**, or idempotent append-only ledgers (never rely on raw local wall-clock `Date.now()` across regions due to NTP skew).
+
+#### Example:
+```javascript
+// Deterministic Last-Write-Wins merge using (hlcTimestamp, regionId) tie-breaker
+function resolveConflict(local, remote) {
+  if (remote.hlc > local.hlc) return remote;
+  if (remote.hlc === local.hlc && remote.regionId > local.regionId) return remote;
+  return local;
+}
+```
 
 ---
 
 ### Q31. How do you build a custom HTTP/2 and gRPC server in Node.js with multiplexed streaming?
 
 #### Answer:
-Use Node's native `http2` module or `@grpc/grpc-js`:
-- HTTP/2 multiplexes hundreds of concurrent requests over a single TCP socket without head-of-line blocking.
-- gRPC uses Protocol Buffers for compact binary serialization and bi-directional streaming.
+Use Node's native `node:http2` module or `@grpc/grpc-js`:
+- HTTP/2 multiplexes hundreds of concurrent bi-directional streams over one persistent TCP+TLS socket without application-layer head-of-line blocking, using HPACK header compression.
+- gRPC adds Protocol Buffers binary framing and streaming RPC contracts (`server-streaming`, `client-streaming`, `bidi-streaming`).
+
+#### Example:
+```javascript
+const http2 = require('node:http2');
+const fs = require('node:fs');
+
+const server = http2.createSecureServer({
+  key: fs.readFileSync('server.key'),
+  cert: fs.readFileSync('server.crt'),
+});
+
+server.on('stream', (stream, headers) => {
+  stream.respond({ 'content-type': 'application/json', ':status': 200 });
+  stream.end(JSON.stringify({ path: headers[':path'], protocol: 'h2' }));
+});
+server.listen(8443);
+```
 
 ---
 
 ### Q32. What are the subtle differences and pitfalls between Node.js Fastify internals and Express internals under high load?
 
 #### Answer:
-- **Routing**: Fastify uses a Radix Tree router ($O(k)$ lookup); Express uses a linear array router ($O(n)$ regex matches).
-- **Serialization**: Fastify uses compiled JSON schemas; Express relies on `JSON.stringify`.
-- **Pitfall**: Fastify does not allow mutating `res` once headers are sent, and Express middleware packages require compatibility adapters (`@fastify/middie`).
+- **Routing**: Fastify uses `find-my-way` (Radix Tree, $O(k)$ path length); Express uses a linear layer stack ($O(n)$ regex iteration).
+- **Serialization**: Fastify compiles `fast-json-stringify` serializers from JSON Schema; Express calls generic `JSON.stringify()`.
+- **Pitfalls**: Returning a value in an `async` Fastify handler AND calling `reply.send()` causes `FST_ERR_REP_ALREADY_SENT`, and Express middleware adapters (`@fastify/middie`) add overhead and break if middleware mutates Node `res` after headers flush.
+
+#### Example:
+```javascript
+// Fastify schema-accelerated route (validates input & compiles fast response serializer)
+fastify.get('/users/:id', {
+  schema: {
+    response: { 200: { type: 'object', properties: { id: { type: 'string' }, name: { type: 'string' } } } },
+  },
+}, async (req) => ({ id: req.params.id, name: 'Ada' }));
+```
 
 ---
 
 ### Q33. How do you implement Contract Testing with Pact across Node.js microservices in CI/CD?
 
 #### Answer:
-- Consumer defines expectations in a Pact test file.
-- The contract is published to the Pact Broker.
-- Provider runs verification tests in CI to ensure downstream API changes never break consumer expectations before deployment.
+Consumer-Driven Contract Testing prevents integration regressions without fragile end-to-end staging environments:
+1. Consumer service tests define expected HTTP/Kafka request & response schemas via `@pact-foundation/pact`, generating a `.json` contract uploaded to a **Pact Broker**.
+2. Provider service CI pulls all consumer contracts and replays them against local provider controllers + `can-i-deploy` check before production release.
+
+#### Example:
+```javascript
+// Consumer Pact test snippet
+await provider
+  .given('user 42 exists')
+  .uponReceiving('a request for user 42')
+  .withRequest({ method: 'GET', path: '/users/42' })
+  .willRespondWith({ status: 200, body: { id: 42, email: 'ada@example.com' } });
+```
 
 ---
 
 ### Q34. How do you build a plugin-based Microkernel architecture in Node.js allowing dynamic module hot-reloading?
 
 #### Answer:
-A microkernel core exports extension hooks. Plugins implement a lifecycle interface (`register()`, `boot()`). At runtime, plugins can be loaded or reloaded by invalidating the `require.cache[modulePath]` entry and instantiating the new module.
+A microkernel core exposes typed extension hooks (`registerRoutes`, `onEvent`) and a lifecycle interface (`init()`, `dispose()`). For CJS hot-reloading in controlled dev/plugin sandboxes, call `dispose()` to clean listeners/timers, remove the entry from `require.cache`, and re-import; in ESM, append a cache-busting query string (`await import(\`\${fileUrl}?v=\${Date.now()}\`)`) while bounding reloads to avoid ESM module-graph memory leaks.
+
+#### Example:
+```javascript
+class Microkernel {
+  constructor() { this.plugins = new Map(); }
+
+  async loadPlugin(name, entryPath) {
+    const prev = this.plugins.get(name);
+    if (prev?.dispose) await prev.dispose();
+    const resolved = require.resolve(entryPath);
+    delete require.cache[resolved];
+    const plugin = require(resolved);
+    await plugin.init(this);
+    this.plugins.set(name, plugin);
+  }
+}
+```

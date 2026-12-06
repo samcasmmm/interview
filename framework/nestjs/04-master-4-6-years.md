@@ -559,78 +559,237 @@ In Docker container ENTRYPOINT:
 ### Q25. How do you architect an Enterprise Circuit Breaker pattern with Fallback Graceful Degradation across third-party failures?
 
 #### Answer:
-Use **Opossum** or custom RxJS state machines:
-- **Closed**: Requests pass through normally.
-- **Open**: After error threshold (e.g. 50% failures), immediately reject calls without touching upstream service, returning a cached or degraded fallback response.
-- **Half-Open**: Periodically send probe requests to check if upstream has recovered.
+Wrap flaky external HTTP/RPC clients (payment gateways, credit bureaus) in **Opossum** inside an injectable NestJS provider:
+- **Closed**: Requests execute normally while tracking rolling error percentages.
+- **Open**: Once error rate exceeds threshold (e.g., 50% over 10s), Opossum fails fast without waiting on socket timeouts and invokes `.fallback()` (returning cached or queued responses).
+- **Half-Open**: Probes upstream with a single request after `resetTimeout` to verify recovery.
+
+#### Example:
+```typescript
+import { Injectable } from '@nestjs/common';
+import CircuitBreaker from 'opossum';
+
+@Injectable()
+export class PaymentGatewayService {
+  private breaker: CircuitBreaker<[string, number], { status: string }>;
+
+  constructor() {
+    this.breaker = new CircuitBreaker(
+      async (orderId: string, amount: number) => this.callStripeApi(orderId, amount),
+      { timeout: 3000, errorThresholdPercentage: 50, resetTimeout: 15000 }
+    );
+    this.breaker.fallback(() => ({ status: 'QUEUED_FOR_RETRY' }));
+  }
+
+  charge(orderId: string, amount: number) {
+    return this.breaker.fire(orderId, amount);
+  }
+
+  private async callStripeApi(orderId: string, amount: number) {
+    return { status: `CHARGED_${orderId}_${amount}` };
+  }
+}
+```
 
 ---
 
 ### Q26. How do you maintain eventually consistent CQRS Read Materialized Views under high concurrency?
 
 #### Answer:
-- Write side emits events with increasing version sequences (`version: 1, 2, 3`).
-- Read model projector checks if incoming event matches `currentVersion + 1`.
-- If an out-of-order event arrives, buffer it temporarily in Redis until missing events arrive or fetch the latest state snapshot from the primary store.
+- Attach strictly monotonic aggregate sequence numbers (`version: 1, 2, 3...`) to every domain event emitted by the write side.
+- Use conditional/versioned upserts (`WHERE version < $incomingVersion`) on the read-model projection store so out-of-order replays or duplicate at-least-once deliveries are idempotent and never overwrite newer state with older snapshots.
+
+#### Example:
+```typescript
+@EventsHandler(OrderStatusChangedEvent)
+export class OrderProjectionHandler implements IEventHandler<OrderStatusChangedEvent> {
+  constructor(private readonly readRepo: OrderReadRepository) {}
+
+  async handle(event: OrderStatusChangedEvent) {
+    // Only apply projection if event version advances current materialized version
+    await this.readRepo.upsertIfNewer(event.orderId, event.status, event.version);
+  }
+}
+```
 
 ---
 
 ### Q27. What are Fastify adapter internals and what critical pitfalls arise when migrating from Express to Fastify in NestJS?
 
 #### Answer:
+NestJS's `@nestjs/platform-fastify` swaps Express for Fastify's `find-my-way` Radix-Tree router and `fast-json-stringify` schema compiler (often 2x+ JSON throughput).
 **Pitfalls to Manage**:
-1. Middleware signature differences: Express middleware (`(req, res, next)`) requires `@fastify/middie`.
-2. File Uploads: Multer does not work natively on Fastify; must use `@fastify/multipart`.
-3. Request / Response mutation: Fastify does not allow mutating `res` directly once headers are sent.
-4. Schema serialization: Fastify enforces strict JSON schema compilation for performance gains.
+1. Express middleware (`(req, res, next)`) is incompatible unless using `@fastify/middie` or Fastify hooks.
+2. `FileInterceptor` (Multer) does not work natively on Fastify — use `@fastify/multipart` or `fastify-multer`.
+3. Mutating `res.header` after `@Res()` sends raw responses throws `Reply was already sent`.
+
+#### Example:
+```typescript
+import { NestFactory } from '@nestjs/core';
+import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
+import multipart from '@fastify/multipart';
+import { AppModule } from './app.module';
+
+async function bootstrap() {
+  const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());
+  await app.register(multipart);
+  await app.listen(3000, '0.0.0.0'); // Fastify binds 127.0.0.1 by default unless '0.0.0.0' is passed!
+}
+```
 
 ---
 
 ### Q28. How do you implement an enterprise dynamic Feature Flagging engine (LaunchDarkly / Unleash) integrated with NestJS?
 
 #### Answer:
-Create a custom `@FeatureFlag('flag_name')` decorator and `FeatureFlagGuard`. The guard inspects user attributes from `req.user` and checks feature toggle states against an in-memory client connected via SSE/WebSockets to LaunchDarkly.
+Maintain a singleton `FeatureFlagService` backed by an SSE/WebSocket streaming SDK client (so flag evaluations happen in $<1\mu\text{s}$ in memory with zero per-request HTTP calls), paired with a custom `@RequireFlag('beta_billing')` decorator and `FeatureFlagGuard` reading tenant/user attributes from `ExecutionContext`.
+
+#### Example:
+```typescript
+import { CanActivate, ExecutionContext, Injectable, NotFoundException, SetMetadata } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+
+export const FLAG_KEY = 'feature_flag';
+export const RequireFlag = (flag: string) => SetMetadata(FLAG_KEY, flag);
+
+@Injectable()
+export class FeatureFlagGuard implements CanActivate {
+  constructor(private reflector: Reflector, private flags: FeatureFlagService) {}
+
+  canActivate(ctx: ExecutionContext): boolean {
+    const flag = this.reflector.get<string>(FLAG_KEY, ctx.getHandler());
+    if (!flag) return true;
+    const req = ctx.switchToHttp().getRequest();
+    if (!this.flags.isEnabled(flag, { userId: req.user?.id, orgId: req.user?.orgId })) {
+      throw new NotFoundException();
+    }
+    return true;
+  }
+}
+```
 
 ---
 
 ### Q29. How do you architect a high-scale Webhook Delivery Engine with HMAC signatures and replay attack prevention?
 
 #### Answer:
-1. Generate an HMAC-SHA256 signature using a shared secret and request payload: `crypto.createHmac('sha256', secret).update(body).digest('hex')`.
-2. Send signature in `X-Signature-SHA256` along with `X-Timestamp`.
-3. Consumer validates timestamp freshness (rejecting requests older than 5 minutes to prevent replay attacks).
-4. Exponential retry queue with BullMQ for offline client servers.
+1. Sign `${timestamp}.${rawBody}` using HMAC-SHA256 with the tenant's webhook secret and emit `X-Signature-256` + `X-Timestamp` headers.
+2. Consumers verify signatures with **`crypto.timingSafeEqual`** (preventing timing attacks) and reject timestamps older than 5 minutes to block replay attacks.
+3. Dispatch deliveries via BullMQ with exponential jitter retries and dead-letter alerting.
+
+#### Example:
+```typescript
+import * as crypto from 'node:crypto';
+
+export function verifyWebhookSignature(secret: string, timestamp: string, rawBody: Buffer, sigHex: string): boolean {
+  const ageSeconds = Math.abs(Date.now() / 1000 - Number(timestamp));
+  if (Number.isNaN(ageSeconds) || ageSeconds > 300) return false; // 5-min replay window
+
+  const expected = crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody.toString('utf8')}`).digest('hex');
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(sigHex, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+```
 
 ---
 
 ### Q30. How do you implement high-performance JSON serialization using `fast-json-stringify` or Protobuf in NestJS?
 
 #### Answer:
-`JSON.stringify()` relies on V8 generic object traversal. `fast-json-stringify` compiles a schema-based C++ serializer ahead-of-time, achieving up to 2x–3x faster serialization for large payload responses in high-throughput microservices.
+Replace `ClassSerializerInterceptor` (which invokes slow `class-transformer` reflection on large arrays) with a custom `NestInterceptor` backed by precompiled `fast-json-stringify` schemas (or gRPC Protobuf binary serialization for service-to-service traffic), yielding 2x–3x faster serialization and lower GC pressure.
+
+#### Example:
+```typescript
+import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
+import fastJson from 'fast-json-stringify';
+import { map } from 'rxjs/operators';
+
+const stringifyOrder = fastJson({
+  type: 'object',
+  properties: { id: { type: 'string' }, totalCents: { type: 'integer' } },
+});
+
+@Injectable()
+export class FastOrderSerializer implements NestInterceptor {
+  intercept(ctx: ExecutionContext, next: CallHandler) {
+    const res = ctx.switchToHttp().getResponse();
+    return next.handle().pipe(
+      map((data) => {
+        res.type('application/json');
+        return stringifyOrder(data);
+      })
+    );
+  }
+}
+```
 
 ---
 
 ### Q31. How do you implement Consumer-Driven Contract Testing using Pact in NestJS microservices?
 
 #### Answer:
-- Consumer microservice defines contract expectations in a Pact test file.
-- Pact broker publishes the generated contract.
-- Provider microservice executes Pact verification against mock or real controllers to guarantee breaking API changes never reach production.
+1. Consumer services publish Pact contract JSON files to a Pact Broker describing expected HTTP/Kafka payloads.
+2. In the NestJS Provider's CI pipeline, spin up the module via `Test.createTestingModule(...)` with mocked repositories/state handlers and run `Verifier` from `@pact-foundation/pact` to prove zero breaking schema changes before merge.
+
+#### Example:
+```typescript
+import { Verifier } from '@pact-foundation/pact';
+
+// Executed in NestJS provider CI test suite against ephemeral app.listen(0)
+await new Verifier({
+  provider: 'OrdersService',
+  providerBaseUrl: 'http://127.0.0.1:4001',
+  pactBrokerUrl: process.env.PACT_BROKER_URL,
+  stateHandlers: {
+    'order 123 exists': async () => { await seedOrder('123'); },
+  },
+}).verifyProvider();
+```
 
 ---
 
 ### Q32. How do you prevent split-brain scenarios and race conditions in multi-pod cron schedulers and cluster singletons?
 
 #### Answer:
-Running `@Cron()` across 10 Kubernetes pods triggers the job 10 times simultaneously.
-- **Solution**: Use distributed locking (Redlock or PostgreSQL advisory locks) before running the scheduled function, or delegate scheduling to a Kubernetes CronJob / BullMQ repeatable job runner.
+Running `@Cron()` (`@nestjs/schedule`) inside 10 Kubernetes replicas executes the cron job 10 times concurrently.
+- **Solution**: Guard cron handlers with a Redis **Redlock** / PostgreSQL advisory lock (`pg_try_advisory_lock`) keyed by job name + time bucket, or move recurring jobs out of web pods into **BullMQ repeatable jobs** or a Kubernetes `CronJob`.
+
+#### Example:
+```typescript
+@Injectable()
+export class BillingCronService {
+  constructor(private readonly dataSource: DataSource) {}
+
+  @Cron('0 * * * *')
+  async generateHourlyInvoices() {
+    const [{ acquired }] = await this.dataSource.query('SELECT pg_try_advisory_lock(90421) AS acquired');
+    if (!acquired) return; // Another replica won the singleton lock
+    try {
+      await this.runInvoiceBatch();
+    } finally {
+      await this.dataSource.query('SELECT pg_advisory_unlock(90421)');
+    }
+  }
+}
+```
 
 ---
 
 ### Q33. How do you build a custom NestJS CLI Schematic to enforce enterprise domain-driven design (DDD) standards?
 
 #### Answer:
-Develop a custom `@angular-devkit/schematics` package containing templates for Aggregate Roots, Value Objects, Domain Events, Repositories, and Use Cases. When developers run `nest g ddd-resource`, it enforces company architectural conventions automatically.
+Build a `@angular-devkit/schematics` collection containing EJS templates for `domain/` (Aggregates, Value Objects), `application/` (Commands, Handlers), and `infrastructure/` (TypeORM Repositories), then register it in `nest-cli.json` (`"collection": "@acme/nest-schematics"`) so `nest g ddd-module orders` scaffolds identical architecture across all teams.
+
+#### Example:
+```json
+// nest-cli.json
+{
+  "collection": "@acme/nest-schematics",
+  "sourceRoot": "src",
+  "compilerOptions": { "deleteOutDir": true }
+}
+```
 
 ---
 

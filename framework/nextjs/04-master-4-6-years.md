@@ -133,91 +133,209 @@ export async function getUserAccount(userId: string) {
 ### Q05. How do you architect a Multi-Region Active-Active deployment for Next.js applications with regional database replicas?
 
 #### Answer:
-1. **Edge Routing**: Anycast DNS (Cloudflare / AWS Route 53) routes users to the nearest regional Next.js container cluster (e.g., US-East, EU-West, AP-East).
+1. **Edge Routing**: Anycast DNS (Cloudflare / AWS Route 53) routes users to the nearest regional Next.js container cluster (e.g., US-East, EU-West, AP-South).
 2. **Read Traffic**: Server Components query regional read-replicas (e.g. AWS Aurora Global Database or Neon read replicas) with $<5\text{ms}$ query latency.
-3. **Write Traffic (Server Actions)**: Routed to primary master database region or executed via distributed multi-primary stores (CockroachDB / Spanner) to prevent replication conflicts.
-4. **Cache Sync**: Use a distributed Redis cluster (Upstash / AWS ElastiCache Global Datastore) for cross-region Data Cache invalidation.
+3. **Write Traffic (Server Actions)**: Routed to the primary write region (or multi-primary distributed SQL like CockroachDB / Spanner) with read-your-own-writes session tokens so users immediately see their own mutations despite replica lag.
+4. **Cache Sync**: Use a globally replicated Redis / Pub-Sub bus (Upstash / AWS ElastiCache Global Datastore) to broadcast `revalidateTag()` invalidations across all regional clusters.
+
+#### Example:
+```typescript
+// lib/db-router.ts
+import { cookies } from 'next/headers';
+import { primaryDb, regionalReplicaDb } from './clients';
+
+export async function getReadDb() {
+  // Stick user to primary briefly after a mutation ("read-your-writes")
+  const recentWrite = (await cookies()).get('rw_primary_pin')?.value;
+  if (recentWrite && Number(recentWrite) > Date.now()) {
+    return primaryDb;
+  }
+  return regionalReplicaDb;
+}
+```
 
 ---
 
 ### Q06. How do you eliminate Serverless Cold-Start latency in AWS Lambda / Vercel for high-traffic enterprise applications?
 
 #### Answer:
-1. **Use Edge Runtime** for latency-critical lightweight endpoints ($<5\text{ms}$ startup).
-2. **Standalone Output**: Shrinks deployment packages to $<80\text{MB}$, drastically cutting decompression time.
-3. **Provisioned Concurrency**: Pre-warm Lambda execution environments in AWS.
-4. **Static Shells with PPR**: Serve static shells immediately from CDN cache, absorbing the first milliseconds of serverless function initialization in parallel.
+1. **Use Edge Runtime** for latency-critical lightweight endpoints ($<5\text{ms}$ isolate startup).
+2. **Standalone Output + Tree-Shaking**: Shrinks deployment bundles under $<50\text{MB}$ via `output: 'standalone'` and `serverExternalPackages`, drastically cutting container decompression time.
+3. **Provisioned Concurrency**: Pre-warm Lambda execution environments for predictable traffic peaks.
+4. **Static Shells with PPR**: Serve cached static shells instantly from CDN edge while dynamic holes stream in parallel with Lambda warmup.
+
+#### Example:
+```javascript
+// next.config.mjs
+export default {
+  output: 'standalone',
+  // Keep heavy native binaries out of compiled server chunks
+  serverExternalPackages: ['sharp', 'pg', 'pino'],
+};
+```
 
 ---
 
 ### Q07. What are the mechanics of HTTP/2 and HTTP/3 multiplexed streaming for RSC payloads and how do you tune CDN proxy buffers?
 
 #### Answer:
-By default, some CDN edge proxies (e.g. NGINX, Cloudflare) buffer backend HTTP responses until the entire payload is generated, completely defeating streaming SSR!
-- **Fix**: Send `X-Accel-Buffering: no` or `Transfer-Encoding: chunked` headers to force reverse proxies to flush chunks to the client immediately as they are emitted by the Next.js server.
+HTTP/2 and HTTP/3 multiplex RSC Flight chunks, CSS, and JS assets over a single connection without head-of-line TCP stalls (HTTP/3 over QUIC eliminates transport head-of-line blocking completely). However, reverse proxies like NGINX buffer upstream chunked responses by default until complete, destroying streaming TTFB.
+- **Fix**: Disable proxy buffering (`X-Accel-Buffering: no`, `proxy_buffering off;`) and ensure compression does not buffer small chunks indefinitely.
+
+#### Example:
+```nginx
+# nginx.conf for self-hosted Streaming SSR / RSC Next.js
+location / {
+  proxy_pass http://nextjs_upstream;
+  proxy_http_version 1.1;
+  proxy_buffering off;          # Flush RSC Suspense chunks immediately
+  proxy_cache off;
+  proxy_set_header X-Accel-Buffering no;
+}
+```
 
 ---
 
 ### Q08. How do you architect an enterprise Design System package supporting both Server Components and Client Components?
 
 #### Answer:
-1. Components with no client hooks (Buttons, Badges, Typography, Grids) must **NOT** have `'use client'`; let them execute as Server Components.
-2. Interactive components (Modals, Dropdowns, Carousels) include `'use client'` at the file header.
-3. In `package.json`, export clean entry points using `"exports"` map:
-   ```json
-   "exports": {
-     ".": "./dist/index.js",
-     "./client": "./dist/client.js"
-   }
-   ```
+1. Static components without hooks or browser APIs (`Button`, `Badge`, `Card`, `Grid`) must **NOT** include `'use client'` so they execute as zero-bundle-size Server Components.
+2. Interactive primitives (`Modal`, `Dropdown`, `Combobox`) include `'use client'` at the top of their source files.
+3. Configure your bundler (`tsup` / Rollup with `preserveDirectives` or multi-entry `"exports"` in `package.json`) so `'use client'` directives survive compilation instead of getting hoisted onto the root barrel file.
+
+#### Example:
+```json
+// packages/ui/package.json
+{
+  "name": "@acme/ui",
+  "sideEffects": ["**/*.css"],
+  "exports": {
+    ".": "./dist/server/index.js",
+    "./client": "./dist/client/index.js",
+    "./styles.css": "./dist/styles.css"
+  }
+}
+```
 
 ---
 
 ### Q09. How do you implement Dynamic Nonce Injection for strict Content Security Policy (CSP) with Streaming SSR?
 
 #### Answer:
-Because streaming SSR streams HTML before the complete document is finished, static hashes cannot be computed.
-1. `middleware.ts` generates a cryptographically random base64 nonce per request (`crypto.randomUUID()`).
-2. Attaches `x-nonce` header to request.
-3. In `app/layout.tsx`, reads `(await headers()).get('x-nonce')` and injects it into `<script nonce={nonce}>`.
+Because Streaming SSR emits inline `<script>` chunks dynamically as `<Suspense>` boundaries resolve, static script hashes cannot be computed ahead of time.
+1. `middleware.ts` generates a cryptographically random base64 nonce per request (`crypto.randomUUID()`), sets `Content-Security-Policy` with `'nonce-${nonce}' 'strict-dynamic'`, and forwards `x-nonce` on request headers.
+2. Reading `(await headers()).get('x-nonce')` in Root Layout opts the route into dynamic rendering and causes Next.js to automatically attach `nonce={nonce}` to all framework hydration and streaming `<script>` tags.
+
+#### Example:
+```typescript
+// middleware.ts
+import { NextResponse, type NextRequest } from 'next/server';
+
+export function middleware(request: NextRequest) {
+  const nonce = Buffer.from(crypto.randomUUID()).toString('base64');
+  const csp = `default-src 'self'; script-src 'self' 'nonce-${nonce}' 'strict-dynamic'; object-src 'none';`;
+
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set('x-nonce', nonce);
+  requestHeaders.set('Content-Security-Policy', csp);
+
+  const response = NextResponse.next({ request: { headers: requestHeaders } });
+  response.headers.set('Content-Security-Policy', csp);
+  return response;
+}
+```
 
 ---
 
 ### Q10. How do you architect a Micro-Frontend system with Next.js using Module Federation and Multi-Zone rewrites?
 
 #### Answer:
-- **Multi-Zones**: Cleanest approach for Next.js. Different teams own separate repositories deployed to independent domains. The main routing layer uses Next.js `rewrites()` to stitch them into a unified URL structure.
-- **Module Federation (@module-federation/nextjs-mf)**: Enables dynamic sharing of React Client Component chunks across micro-frontends at runtime without iframe sandboxing.
+- **Multi-Zones (Recommended for App Router)**: Independent Next.js apps deployed on separate origins/services (e.g., `/checkout`, `/docs`) stitched under one primary domain via `next.config.js` `rewrites()` and `assetPrefix` to prevent `/_next/static` path collisions.
+- **Module Federation**: Shares client-side React components at runtime across builds, though it requires careful `react` singleton pinning and does not natively span Server Component boundaries across separate deployments.
+
+#### Example:
+```javascript
+// Primary Shell next.config.mjs (Multi-Zones)
+export default {
+  async rewrites() {
+    return [
+      { source: '/docs', destination: `${process.env.DOCS_ORIGIN}/docs` },
+      { source: '/docs/:path*', destination: `${process.env.DOCS_ORIGIN}/docs/:path*` },
+    ];
+  },
+};
+
+// Docs App next.config.mjs
+// export default { basePath: '/docs', assetPrefix: 'https://docs-cdn.example.com' };
+```
 
 ---
 
 ### Q11. How do you resolve Asset Version Skew during rolling Kubernetes deployments without crashing client navigations?
 
 #### Answer:
-**The Problem**: Pods on Version 2 deploy while users are navigating Version 1. When a Version 1 user clicks a link, they request `_next/static/chunks/v1-hash.js` which no longer exists on Version 2 pods, triggering runtime 404 script errors.
+**The Problem**: Pods running `v2` replace `v1` during a rolling deploy while active browser tabs still hold `v1`'s HTML/RSC manifests. When those tabs navigate, requests for `_next/static/chunks/v1-hash.js` hit `v2` pods and return HTTP 404, crashing client transitions.
 - **Enterprise Solutions**:
-  1. Upload all `_next/static` assets to an external durable CDN bucket (S3 / Cloudflare R2) with permanent immutable retention before triggering rolling updates.
-  2. Maintain older assets on the CDN for at least 7 days post-deployment.
+  1. Upload `_next/static/*` to a durable external CDN/S3 bucket during CI **before** shifting traffic, retaining previous hashed assets for 7–14 days.
+  2. Configure `deploymentId` (or custom `x-deployment-id` Skew Protection header) so mismatched client navigations fall back to a hard document reload cleanly.
+
+#### Example:
+```bash
+# CI/CD step before Kubernetes rollout
+aws s3 sync .next/static s3://acme-next-assets/_next/static \
+  --cache-control "public, max-age=31536000, immutable"
+# Notice: NO --delete flag, so v1 hashed chunks remain available to active tabs
+```
 
 ---
 
 ### Q12. How do you optimize V8 heap allocation and tune GC flags for high-throughput self-hosted Next.js standalone containers?
 
 #### Answer:
-In Docker container commands:
-- Set `--max-old-space-size=1536` to constrain V8 heap to ~75% of container RAM limits to avoid sudden Kubernetes OOMKills.
-- Tune `--optimize-for-size` in memory-constrained environments.
-- Use Sharp with `sharp.cache(false)` to prevent native C++ image memory buffers from ballooning outside the V8 heap.
+Node.js defaults V8 heap limits based on host machine RAM rather than cgroup container limits on older runtimes, or lets native C++ allocations (`sharp` / `libvips` image buffers) push RSS past Kubernetes memory limits and trigger `OOMKilled (Exit 137)`.
+- Constrain `--max-old-space-size` to ~70–75% of the pod memory limit.
+- Disable `sharp.cache(false)` (or cap `sharp.concurrency(2)`) to bound native off-heap memory.
+
+#### Example:
+```dockerfile
+# Dockerfile CMD for a 2GiB Kubernetes memory limit pod
+ENV NODE_OPTIONS="--max-old-space-size=1536 --max-semi-space-size=32"
+CMD ["node", "server.js"]
+```
 
 ---
 
 ### Q13. How do you architect a 10M+ SKU E-Commerce platform using Partial Prerendering (PPR) and On-Demand Tag Revalidation?
 
 #### Answer:
-1. Pre-render 0 static pages at build time (`generateStaticParams` returns empty array or top 1000 items) to keep build times under 2 minutes.
-2. Configure dynamic routes with `export const experimental_ppr = true`.
-3. First visitor generates the static shell and streams dynamic pricing.
-4. When product inventory updates in the ERP, publish an event to Kafka; a webhook listener executes `revalidateTag('product-${sku}')` in Next.js, immediately invalidating the CDN cache globally in $<300\text{ms}$.
+1. Pre-build only the top ~500 SKUs in `generateStaticParams` (or return `[]`) so CI builds finish in $<2$ minutes instead of timing out across 10M pages.
+2. Enable Partial Prerendering (`experimental: { ppr: true }` in Next 15 / Cache Components in Next 16) so the product shell (nav, layout, breadcrumbs) renders statically at the edge while live inventory/pricing streams inside `<Suspense>`.
+3. Tag product fetches (`next: { tags: [`sku-${sku}`] }`) and consume ERP inventory webhooks/Kafka events to invoke `revalidateTag(\`sku-\${sku}\`)` globally in $<300\text{ms}$.
+
+#### Example:
+```tsx
+// app/products/[sku]/page.tsx
+import { Suspense } from 'react';
+import { unstable_cache } from 'next/cache';
+
+const getStaticProductInfo = (sku: string) =>
+  unstable_cache(async () => db.product.findUnique({ where: { sku } }), [`sku-${sku}`], {
+    tags: [`sku-${sku}`],
+  })();
+
+export default async function ProductPage({ params }: { params: Promise<{ sku: string }> }) {
+  const { sku } = await params;
+  const product = await getStaticProductInfo(sku);
+  return (
+    <main>
+      <h1>{product?.name}</h1>
+      <Suspense fallback={<span>Checking live stock...</span>}>
+        <LiveInventoryBadge sku={sku} />
+      </Suspense>
+    </main>
+  );
+}
+```
 
 ---
 
@@ -244,42 +362,90 @@ export async function register() {
 ### Q15. How do you design an offline-first Progressive Web App (PWA) with App Router and Service Workers?
 
 #### Answer:
-Use `@ducanh2912/next-pwa`:
-- Cache static shells and precached assets (`_next/static`) in the browser CacheStorage.
-- Intercept navigation requests in the Service Worker: return cached static HTML shells when offline, and queue pending Server Action mutations in IndexedDB to synchronize via Background Sync API once connectivity is restored.
+Configure a Serwist / Workbox Service Worker (`app/sw.ts`) alongside `app/manifest.ts`:
+- Precache static App Router assets (`_next/static/*`) and offline fallback shells in browser `CacheStorage`.
+- Intercept failed `POST` / Server Action mutations when `navigator.onLine === false`, persist them into an IndexedDB outbox, and replay via the Background Sync API once network connectivity returns.
+
+#### Example:
+```typescript
+// app/manifest.ts
+import type { MetadataRoute } from 'next';
+
+export default function manifest(): MetadataRoute.Manifest {
+  return {
+    name: 'Offline Field App',
+    short_name: 'FieldApp',
+    start_url: '/',
+    display: 'standalone',
+    icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }],
+  };
+}
+```
 
 ---
 
 ### Q16. How does Next.js handle backpressure when streaming large responses from upstream microservices through Server Components?
 
 #### Answer:
-Server Components utilize Node.js Web Streams (`ReadableStream`). When an upstream API yields data chunks, React consumes them via async generators. If the client network connection slows down, TCP backpressure automatically throttles the server stream and pauses reading from the upstream microservice socket.
+Next.js App Router uses Web Streams (`ReadableStream` / `TransformStream`) for both Route Handlers and RSC Flight streams. When a browser client reads slowly on a 3G connection, the underlying socket write buffer fills and TCP backpressure propagates up through `TransformStream` to pause pulling chunks from upstream `fetch().body` streams — preventing Node.js memory from buffering gigabytes in RAM.
+
+#### Example:
+```typescript
+// app/api/export/route.ts — zero-buffer streaming proxy with backpressure
+export async function GET() {
+  const upstream = await fetch('http://reports-service.internal/csv-stream');
+  return new Response(upstream.body, {
+    headers: {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'X-Accel-Buffering': 'no',
+    },
+  });
+}
+```
 
 ---
 
 ### Q17. What are the architectural differences between Next.js on Vercel vs Next.js self-hosted on Kubernetes (OpenNext / Standalone)?
 
 #### Answer:
-- **Vercel**: Serverless architecture, Edge Middleware, distributed Edge Config, automatic image optimization via global CDN, zero-config ISR via KV cache.
-- **Self-Hosted (Kubernetes Standalone)**: Long-running Node.js process, persistent TCP connections, requires custom distributed Cache Handlers (Redis), requires dedicated image optimization servers (Sharp) or Cloudflare CDN, full control over network topologies and VPC security.
+| Capability | Vercel Managed | Self-Hosted Kubernetes (`standalone`) |
+| :--- | :--- | :--- |
+| **Compute Model** | Serverless / Fluid Compute + Edge Network | Long-running Node.js pods behind Ingress |
+| **Data / ISR Cache** | Distributed Edge KV automatically synced | Local filesystem per pod unless replaced with custom Redis `IncrementalCache` |
+| **Image Optimization** | Global CDN + managed Sharp workers | Runs on pod CPU unless offloaded to CDN/Cloudflare Images |
+| **DB Connections** | Needs HTTP/serverless pooler (PgBouncer/Neon) | Persistent TCP `pg.Pool` per pod |
+
+#### Example:
+```yaml
+# k8s-deployment.yaml readinessProbe ensuring pod only receives traffic once Next.js listens
+readinessProbe:
+  httpGet:
+    path: /api/health
+    port: 3000
+  initialDelaySeconds: 5
+  periodSeconds: 5
+```
 
 ---
 
 ### Q18. How do you implement Zero-Trust Authorization using a Data Access Layer (DAL) and DTO projection in Server Components?
 
 #### Answer:
-Never query the database directly inside page components without a validation layer:
-- Build a dedicated **Data Access Layer (DAL)** that verifies the authenticated session, checks user permissions, and projects raw database entities into sanitized DTOs before returning them to Server Components.
+Never trust `middleware.ts` alone for authorization or query the database directly inside page components without checks:
+- Centralize all auth verification and tenant filtering inside a `server-only` **Data Access Layer (DAL)** that verifies the session (`React.cache` deduplicated per request) and projects database entities into strict DTOs.
 
 #### Example:
 ```typescript
 // lib/dal.ts
 import 'server-only';
+import { cache } from 'react';
 import { auth } from '@/auth';
 import db from '@/lib/db';
 
+export const getCurrentSession = cache(async () => auth());
+
 export async function getDocument(docId: string) {
-  const session = await auth();
+  const session = await getCurrentSession();
   if (!session?.user) throw new Error('Unauthenticated');
 
   const doc = await db.document.findUnique({ where: { id: docId } });
@@ -287,7 +453,6 @@ export async function getDocument(docId: string) {
     throw new Error('Forbidden'); // Tenant isolation enforcement
   }
 
-  // DTO Projection: Strip sensitive internal fields
   return { id: doc.id, title: doc.title, content: doc.content };
 }
 ```
@@ -297,143 +462,368 @@ export async function getDocument(docId: string) {
 ### Q19. How do you build automated Codemods / AST transformers to migrate legacy Pages Router apps to App Router at scale?
 
 #### Answer:
-Use **jscodeshift**:
-- Parse files into an AST.
-- Transform `export async function getServerSideProps` into async Server Component data fetches.
-- Replace `next/router` with `next/navigation`.
-- Rename route files to `page.tsx` inside directory structures.
+Use **jscodeshift** (or `@next/codemod`) to parse TypeScript/JSX files into ASTs, deterministically rewrite `next/router` imports to `next/navigation`, unwrap `getServerSideProps` into async Server Component props, and validate changes via `tsc --noEmit` in CI.
+
+#### Example:
+```typescript
+// jscodeshift codemod snippet: replace 'next/router' with 'next/navigation'
+import type { API, FileInfo } from 'jscodeshift';
+
+export default function transform(file: FileInfo, api: API) {
+  const j = api.jscodeshift;
+  const root = j(file.source);
+  root
+    .find(j.ImportDeclaration, { source: { value: 'next/router' } })
+    .forEach((p) => {
+      p.node.source.value = 'next/navigation';
+    });
+  return root.toSource();
+}
+```
 
 ---
 
 ### Q20. How do you scale Image Optimization throughput in self-hosted Next.js clusters using Sharp and external S3 caching?
 
 #### Answer:
-In high-traffic self-hosted environments, dynamic image optimization can exhaust CPU.
-- Offload image resizing to a dedicated Cloudflare Images or Imgix CDN.
-- In `next.config.js`, configure `images: { loader: 'custom', path: 'https://cdn.img.com' }` to bypass the Next.js Node.js server entirely.
+Dynamic image resizing with `sharp` is CPU- and memory-intensive; running it on the same Node.js pods serving SSR pages can degrade page latency under load.
+- Offload `/_next/image` to an external CDN (Cloudflare Images, Imgix, AWS CloudFront + Lambda@Edge) via a custom `loaderFile` in `next.config.js`, keeping Next.js pods focused purely on SSR/RSC.
+
+#### Example:
+```typescript
+// lib/image-loader.ts (referenced in next.config.mjs: images: { loader: 'custom', loaderFile: './lib/image-loader.ts' })
+export default function cloudflareLoader({ src, width, quality }: { src: string; width: number; quality?: number }) {
+  return `https://cdn.example.com/cdn-cgi/image/width=${width},quality=${quality ?? 75},format=auto/${src}`;
+}
+```
 
 ---
 
 ### Q21. How do you design a Real-Time Collaborative Canvas using Next.js Server Components, Yjs / CRDTs, and WebSockets?
 
 #### Answer:
-- Next.js Server Component loads the initial document snapshot from PostgreSQL for instant FCP.
-- Client Component connects to a dedicated WebSocket server running **Yjs (CRDT)** to merge concurrent edits peer-to-peer with zero merge conflicts.
+1. Next.js Server Component fetches and renders the initial persisted document snapshot from PostgreSQL for instant FCP and SEO.
+2. Client Component hydrates and joins a dedicated stateful WebSocket server (e.g., Hocuspocus / `y-websocket`) that synchronizes binary **Yjs CRDT** deltas peer-to-peer and persists compacted snapshots asynchronously back to Postgres.
+
+#### Example:
+```tsx
+// components/CollaborativeEditor.tsx ('use client')
+'use client';
+import { useEffect, useState } from 'react';
+import * as Y from 'yjs';
+import { WebsocketProvider } from 'y-websocket';
+
+export function CollaborativeEditor({ docId, initialText }: { docId: string; initialText: string }) {
+  const [text, setText] = useState(initialText);
+
+  useEffect(() => {
+    const ydoc = new Y.Doc();
+    const provider = new WebsocketProvider('wss://collab.example.com', docId, ydoc);
+    const yText = ydoc.getText('content');
+    yText.observe(() => setText(yText.toString()));
+    return () => {
+      provider.destroy();
+      ydoc.destroy();
+    };
+  }, [docId]);
+
+  return <pre>{text}</pre>;
+}
+```
 
 ---
 
 ### Q22. How do you prevent Prototype Pollution, ReDoS, and mass-assignment vulnerabilities in Next.js Server Actions?
 
 #### Answer:
-1. Enforce strict schema validation using **Zod with `.strict()`** to strip unknown properties and prevent prototype tampering.
-2. Avoid nested regex quantifiers.
-3. Reject payloads containing `__proto__` or `constructor` keys.
+Server Actions are public HTTP `POST` endpoints under the hood — attackers can send arbitrary JSON/FormData directly with `curl`:
+1. Validate every argument with **Zod `.strict()`** (or explicit field pick-lists) — never pass raw `Object.fromEntries(formData)` directly to Prisma/Drizzle `.create({ data })` (prevents mass assignment like `role: 'ADMIN'`).
+2. Avoid nested regex quantifiers (`(a+)+`) on unbounded strings (prevents ReDoS event-loop freeze) and sanitize dynamic object keys against `__proto__`/`constructor`/`prototype`.
+
+#### Example:
+```typescript
+'use server';
+import { z } from 'zod';
+
+const UpdateProfileSchema = z.object({
+  displayName: z.string().min(2).max(50),
+  bio: z.string().max(200).optional(),
+}).strict(); // Rejects injected fields like { role: 'admin', __proto__: ... }
+
+export async function updateProfileAction(rawInput: unknown) {
+  const parsed = UpdateProfileSchema.safeParse(rawInput);
+  if (!parsed.success) return { error: 'Invalid input' };
+  // Safe to persist parsed.data
+  return { ok: true };
+}
+```
 
 ---
 
 ### Q23. How do you architect a Multi-Tenant SaaS platform with custom domains, tenant-specific themes, and isolated cache partitions?
 
 #### Answer:
-1. `middleware.ts` maps incoming custom domain (`customer.com`) to `tenant_id`.
-2. Rewrites path to `/tenants/[tenant_id]/...`.
-3. Injects tenant-specific CSS variables dynamically in the Root Layout.
-4. Partitions all `unstable_cache()` and `revalidateTag()` calls with tenant prefix: `tag: `${tenantId}-products``.
+1. `middleware.ts` inspects the `Host` header (`portal.acme-corp.com`), resolves `tenantId`, and rewrites internally to `/tenants/[tenantId]/...`.
+2. Root tenant layout loads tenant branding tokens and injects scoped CSS variables (`--brand-primary`).
+3. Every `unstable_cache` key and `revalidateTag` is namespaced with `tenantId` (`tenant:${tenantId}:products`) so one tenant's revalidation never purges or leaks another tenant's cache.
+
+#### Example:
+```typescript
+// middleware.ts
+import { NextResponse, type NextRequest } from 'next/server';
+
+export function middleware(req: NextRequest) {
+  const host = req.headers.get('host') ?? '';
+  const url = req.nextUrl.clone();
+  if (host !== 'app.saas.com') {
+    url.pathname = `/_tenants/${host}${url.pathname}`;
+    return NextResponse.rewrite(url);
+  }
+  return NextResponse.next();
+}
+```
 
 ---
 
 ### Q24. How do you implement end-to-end type safety between backend microservices and Next.js using tRPC or OpenAPI generators?
 
 #### Answer:
-- Export the backend router type (`AppRouter`) as a shared npm package or monorepo workspace package (`@repo/api`).
-- Next.js client and Server Components invoke the tRPC client with full autocomplete and compile-time type validation without writing any manual DTO interfaces.
+In monorepos (Turborepo / pnpm workspaces), share either a **tRPC `AppRouter` type** (`@repo/api`) or auto-generated **OpenAPI TypeScript clients** (`openapi-typescript` + `openapi-fetch`) so breaking API changes in NestJS/Node microservices immediately fail Next.js `next typegen && tsc --noEmit` in CI.
+
+#### Example:
+```typescript
+// app/dashboard/page.tsx (Server Component calling typed OpenAPI fetch client)
+import createClient from 'openapi-fetch';
+import type { paths } from '@repo/api-types';
+
+const api = createClient<paths>({ baseUrl: process.env.API_INTERNAL_URL });
+
+export default async function OrdersPage() {
+  const { data } = await api.GET('/v1/orders', { params: { query: { limit: 20 } } });
+  return <pre>{JSON.stringify(data)}</pre>;
+}
+```
 
 ---
 
 ### Q25. How do you design an enterprise A/B testing engine with zero layout shift and edge-computed variant assignments?
 
 #### Answer:
-1. Edge Middleware computes variant hash using visitor cookie or IP.
-2. Rewrites request directly to the variant route before rendering starts.
-3. Because the rewrite happens before HTML generation, the page renders with the exact variant markup with **zero layout shift (CLS = 0)**.
+1. Edge Middleware reads or assigns a deterministic variant cookie (`ab_hero=B` via MurmurHash/SHA-256 of visitor ID).
+2. Rewrites the request to a pre-rendered variant route (`/variants/B/...`) before React renders HTML.
+3. Because the server emits the exact variant markup on the first byte, **Cumulative Layout Shift is strictly `0`** and pages stay CDN-cacheable per variant cookie.
+
+#### Example:
+```typescript
+// middleware.ts
+export function middleware(req: NextRequest) {
+  const existing = req.cookies.get('ab_pricing')?.value;
+  const variant = existing ?? (Math.random() < 0.5 ? 'control' : 'v2');
+  const res = NextResponse.rewrite(new URL(`/pricing/${variant}`, req.url));
+  if (!existing) res.cookies.set('ab_pricing', variant, { maxAge: 60 * 60 * 24 * 30 });
+  return res;
+}
+```
 
 ---
 
 ### Q26. How do you manage database connection starvation in serverless Next.js functions using connection proxies and edge drivers?
 
 #### Answer:
-Traditional TCP database connections cannot be pooled effectively across ephemeral Lambda instances.
-- Use HTTP/WebSocket-based database drivers (e.g. `@neondatabase/serverless` or Prisma Accelerate) that multiplex queries over HTTP connections rather than opening persistent TCP sockets.
+Each serverless Lambda/Vercel invocation opens its own Node process; 500 concurrent requests instantly exhaust PostgreSQL's `max_connections` (typically 100–200).
+- **Solutions**: Place **PgBouncer** (transaction pooling mode) or **Prisma Accelerate / Supabase Supavisor** in front of Postgres, or use HTTP/WebSocket serverless drivers (`@neondatabase/serverless`) and keep `globalThis` singleton Prisma clients in Node containers.
+
+#### Example:
+```typescript
+// lib/prisma.ts — prevents hot-reload / pool explosion in Node.js runtimes
+import { PrismaClient } from '@prisma/client';
+
+const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
+export const prisma = globalForPrisma.prisma ?? new PrismaClient();
+if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
+```
 
 ---
 
 ### Q27. How do you build an automated CI/CD preview deployment pipeline with Playwright E2E testing on ephemeral environments?
 
 #### Answer:
-1. GitHub Actions triggers on Pull Request.
-2. Deploys an ephemeral preview environment on Vercel or Kubernetes namespace.
-3. Runs headless Playwright E2E tests against the preview URL.
-4. Comments test results and Lighthouse performance scores directly on the PR.
+1. Pull Request opens $\rightarrow$ GitHub Actions builds and deploys an ephemeral preview URL (Vercel Preview or Kubernetes PR namespace with seeded ephemeral DB).
+2. CI waits for the preview URL healthcheck, runs sharded **Playwright E2E + Lighthouse CI** checks against the real deployed SSR/Edge routes, and posts trace artifacts on failure.
+
+#### Example:
+```yaml
+# .github/workflows/e2e-preview.yml
+jobs:
+  playwright:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npx playwright install --with-deps chromium
+      - run: npx playwright test --shard=1/4
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ needs.deploy_preview.outputs.url }}
+```
 
 ---
 
 ### Q28. How do you tune Linux container kernel parameters and Node.js flags for high-concurrency self-hosted Next.js pods?
 
 #### Answer:
-In Kubernetes deployment manifest:
-- Set `NODE_ENV=production`.
-- Tune container `sysctl`: `net.core.somaxconn=32768`.
-- Enable Node.js cluster mode or run multiple pods behind an NGINX ingress controller with HTTP/2 keep-alive.
+Under heavy traffic spikes, default Linux socket backlogs (`somaxconn = 128`) silently drop TCP SYN/accept connections before Node.js can accept them.
+- Tune `net.core.somaxconn=32768` and `net.ipv4.tcp_max_syn_backlog=16384` via Kubernetes Pod `securityContext.sysctls` (or node DaemonSet).
+- Set `NODE_ENV=production`, increase `UV_THREADPOOL_SIZE` if doing heavy local FS/crypto work, and run one Node process per container with horizontal pod autoscaling behind HTTP/2 NGINX/Envoy ingress.
+
+#### Example:
+```yaml
+# Kubernetes PodSpec sysctl & resource tuning
+spec:
+  securityContext:
+    sysctls:
+      - name: net.core.somaxconn
+        value: "32768"
+  containers:
+    - name: nextjs
+      env:
+        - name: NODE_ENV
+          value: "production"
+        - name: UV_THREADPOOL_SIZE
+          value: "16"
+```
 
 ---
 
 ### Q29. How do you implement immutable audit logging for Server Actions and mutations across distributed microservices?
 
 #### Answer:
-Wrap Server Actions in a higher-order action creator (`createSafeAction`) that automatically captures authenticated user ID, client IP, action name, payload diff, and timestamp, emitting an audit event to a Kafka topic or Elasticsearch audit log.
+Wrap all Server Actions with a higher-order builder (`createAuditedAction`) that extracts the verified user ID, tenant, IP (`x-forwarded-for`), action identifier, and input/output metadata, persisting an append-only audit record inside the same DB transaction (Transactional Outbox) or emitting asynchronously via `after()` (Next.js 15+) so logging never delays the user response.
+
+#### Example:
+```typescript
+import { after } from 'next/server';
+import { headers } from 'next/headers';
+
+export async function recordAudit(action: string, userId: string, resourceId: string) {
+  const ip = (await headers()).get('x-forwarded-for') ?? 'unknown';
+  // Runs after response streams to client without blocking UI latency
+  after(async () => {
+    await auditStore.append({ action, userId, resourceId, ip, at: new Date().toISOString() });
+  });
+}
+```
 
 ---
 
 ### Q30. How do you architect a sub-50ms Global Search engine with Next.js App Router, Meilisearch / Algolia, and Optimistic UI?
 
 #### Answer:
-- Pre-render search layout in a Server Component.
-- Search input executes client-side queries directly against the edge search index (Algolia / Meilisearch) via CDN.
-- Pre-fetches matched product routes using `router.prefetch()` so clicking a search result renders instantaneously.
+1. Render initial search results on the server via URL `searchParams` (`?q=laptop`) so search pages are SEO-indexable and bookmarkable.
+2. Hydrate a Client input that queries an edge-replicated search index directly (using scoped public search-only API keys) with `useDeferredValue` / `useTransition`.
+3. Prefetch top matching product routes via `router.prefetch()` so navigation completes in $<50\text{ms}$.
+
+#### Example:
+```tsx
+'use client';
+import { useRouter } from 'next/navigation';
+import { useTransition } from 'react';
+
+export function InstantSearchBar({ initialQuery }: { initialQuery: string }) {
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+
+  const onSearch = (q: string) => {
+    startTransition(() => {
+      router.replace(`/search?q=${encodeURIComponent(q)}`, { scroll: false });
+    });
+  };
+
+  return <input defaultValue={initialQuery} onChange={(e) => onSearch(e.target.value)} aria-busy={isPending} />;
+}
+```
 
 ---
 
 ### Q31. How do you profile CPU flamegraphs and memory retainers in Next.js Server Components using Node.js inspector?
 
 #### Answer:
-Start the Next.js production server with `NODE_OPTIONS="--inspect" next start`:
-- Attach Chrome DevTools.
-- Record CPU profile during load testing to detect bottlenecks in RSC serialization or Markdown parsing.
+Run `NODE_OPTIONS="--inspect --heap-prof" next start` in a staging container during an `autocannon`/`k6` load test:
+- Connect Chrome DevTools (`chrome://inspect`) or capture `.cpuprofile` / `.heapprofile` files on `SIGUSR1`.
+- Inspect **Bottom-Up** and **Flamegraph** views to catch expensive synchronous SSR work (e.g., uncached Markdown/Shiki syntax highlighting, huge RSC Flight JSON serialization, or `AsyncLocalStorage` misuse).
+
+#### Example:
+```bash
+# Capture a 30s CPU profile of production Next.js server under load
+NODE_OPTIONS="--cpu-prof --cpu-prof-dir=/tmp/profiles" npx next start -p 3000
+```
 
 ---
 
 ### Q32. What are the security risks of SSR injection and HTML escaping vulnerabilities in Next.js, and how does React prevent XSS?
 
 #### Answer:
-React automatically escapes all string values rendered in JSX before inserting them into the DOM, preventing Cross-Site Scripting (XSS).
-- **Vulnerabilities arise only when**:
-  1. Using `dangerouslySetInnerHTML={{ __html: userContent }}` without sanitization (always sanitize with `DOMPurify` / `sanitize-html`).
-  2. Unsafely embedding user input into inline `<script>` tags without JSON escaping.
+React automatically escapes JSX text content (`{userbio}`), preventing direct `<script>` injection. Critical XSS vectors remain when:
+1. Using `dangerouslySetInnerHTML` without `DOMPurify` / `sanitize-html`.
+2. Interpolating untrusted data inside `<script>` JSON hydration tags where `</script>` prematurely closes the tag (always serialize with `JSON.stringify(data).replace(/</g, '\\u003c')`).
+3. Rendering unvalidated `href` URLs (`javascript:alert(1)`).
+
+#### Example:
+```tsx
+// Safe inline JSON-LD script in Server Component
+export function JsonLdScript({ payload }: { payload: Record<string, unknown> }) {
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  return <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: safeJson }} />;
+}
+```
 
 ---
 
 ### Q33. How do you build a custom asset CDN pipeline with Cloudflare Workers in front of self-hosted Next.js clusters?
 
 #### Answer:
-Deploy a Cloudflare Worker in front of the Next.js origin:
-- Cache all `/_next/static/*` requests permanently at Cloudflare edge data centers.
-- Implement tiered cache and stale-while-revalidate to shield origin pods from spike traffic.
+Place Cloudflare Workers in front of self-hosted Kubernetes origin pods:
+1. Permanently cache immutable `/_next/static/*` assets at Cloudflare edge (`Cache-Control: public, max-age=31536000, immutable`).
+2. Strip unnecessary tracking cookies (`utm_*`) from public cache keys to maximize cache hit ratio.
+3. Preserve `Vary: RSC, Next-Router-State-Tree, Next-Router-Prefetch` headers so CDN caching never serves raw Flight JSON payloads to full HTML browser requests (and vice versa).
+
+#### Example:
+```typescript
+// Cloudflare Worker snippet protecting Next.js App Router Flight vs HTML cache separation
+export default {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/_next/static/')) {
+      return fetch(request, { cf: { cacheEverything: true, cacheTtl: 31536000 } });
+    }
+    return fetch(request);
+  },
+};
+```
 
 ---
 
 ### Q34. What is the future architecture of React 19 and Next.js (Server Functions, Asset Loading, Document Metadata, Actions)?
 
 #### Answer:
-- **Server Functions**: Standardized cross-framework specification for Server Actions.
-- **Native Document Metadata**: Built-in `<title>`, `<meta>`, and `<link>` hoisting natively in React without external packages.
-- **Resource Preloading**: React 19 APIs (`preload`, `preinit`) for fine-grained browser asset priority control directly in component rendering.
-- **`use()` API**: Read promises and context conditionally inside render.
+Next.js 15/16 + React 19 converge around unified full-stack primitives:
+- **Server Functions (`'use server'`)**: Standardized async RPC functions invoked seamlessly from `<form action={fn}>` or `useActionState` with progressive enhancement (works even before client JS hydrates).
+- **Native Asset & Metadata Hoisting**: `<title>`, `<meta>`, `preload()`, and `preinit()` managed natively inside React streaming without third-party head managers.
+- **Partial Prerendering / Cache Components (`'use cache'`)**: Combines static edge speed with dynamic per-request personalization inside a single route render pass.
+
+#### Example:
+```tsx
+// Progressive-enhancement Server Function + React 19 useActionState
+'use client';
+import { useActionState } from 'react';
+import { createInvoiceAction } from './actions';
+
+export function InvoiceForm() {
+  const [state, action, pending] = useActionState(createInvoiceAction, { error: null });
+  return (
+    <form action={action}>
+      <input name="amount" type="number" required />
+      <button disabled={pending}>{pending ? 'Creating...' : 'Create Invoice'}</button>
+      {state.error && <p role="alert">{state.error}</p>}
+    </form>
+  );
+}
+```
